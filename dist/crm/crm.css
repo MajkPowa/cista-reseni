@@ -169,6 +169,10 @@ main{padding:16px 16px 28px;min-width:0}
 .chip[aria-pressed=true] span{background:rgba(255,255,255,.18);color:var(--white)}
 .search-field,.toolbar .field{margin-bottom:0}
 .toolbar{display:grid;grid-template-columns:minmax(0,1fr);gap:10px}
+.customer-tools{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+.customer-tools .list-count{margin:0 auto 0 0}
+.customer-tools .list-count:empty{display:none}
+@media (max-width:560px){.customer-tools .list-count{flex-basis:100%}.customer-tools .btn{flex:auto;padding-inline:8px}}
 
 /* Úkoly */
 .task{display:grid;grid-template-columns:48px minmax(0,1fr) auto;align-items:center;gap:4px;min-height:56px;padding:4px 14px 4px 4px;background:var(--white);border:1px solid var(--line);border-radius:var(--radius)}

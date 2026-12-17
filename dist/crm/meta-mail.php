@@ -35,9 +35,16 @@ if (!isset($data['purpose'],$data['time'],$data['role']) || $data['purpose'] !==
     || !is_int($data['time']) || abs(time()-$data['time']) > 180) stopMail(403, 'expired');
 if (!function_exists('mail')) stopMail(503, 'transport');
 // Short-term replay protection. Firestore is the permanent record. Never store payloads here.
-$dir = sys_get_temp_dir().'/cr-mail-'.substr(hash('sha256', __FILE__), 0, 24);
-if ((!is_dir($dir) && !@mkdir($dir,0700) && !is_dir($dir)) || is_link($dir) ||
-    !is_writable($dir) || (fileperms($dir) & 0077) !== 0) stopMail(503, 'storage');
+$dir = false;
+// Some hosts restrict the system temp folder through open_basedir.
+foreach (array(dirname(__FILE__).'/.mail-state',sys_get_temp_dir()) as $root) {
+    $candidate = $root.'/cr-mail-'.substr(hash('sha256', __FILE__), 0, 24);
+    if ((!@is_dir($candidate) && !@mkdir($candidate,0700) && !@is_dir($candidate)) ||
+        @is_link($candidate) || !@is_writable($candidate) || (@fileperms($candidate) & 0077) !== 0) continue;
+    $dir = $candidate;
+    break;
+}
+if (!$dir) stopMail(503, 'storage');
 $role = $data['role'];
 if ($role === 'probe') stopMail(200, 'ready');
 if (!isset($data['id'], $data['email']) || !in_array($role,array('notify','confirm'),true)

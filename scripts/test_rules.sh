@@ -30,9 +30,15 @@ expect "poptávka s polem navíc" 403 "$(inquiry rules-test-3 '"note":{"stringVa
 expect "poptávka s neplatným e-mailem" 403 "$(inquiry rules-test-4 '"email":{"stringValue":"nope"}')"
 expect "poptávka s neznámou službou" 403 "$(inquiry rules-test-5 '"service":{"stringValue":"jine"}')"
 expect "poptávka bez serverového času" 403 "$(inquiry rules-test-6 '' no)"
+expect "poptávka s PSČ" 200 "$(inquiry rules-test-7 '"postalCode":{"stringValue":"01234"}')"
+expect "poptávka s neúplným PSČ" 403 "$(inquiry rules-test-8 '"postalCode":{"stringValue":"1234"}')"
+expect "PSČ musí být text" 403 "$(inquiry rules-test-9 '"postalCode":{"integerValue":"12345"}')"
+expect "poptávka s podvrženým zdrojem" 403 "$(inquiry rules-test-10 '"source":{"stringValue":"meta"}')"
+expect "poptávka s podvrženými údaji Meta" 403 "$(inquiry rules-test-11 '"meta":{"mapValue":{"fields":{}}}')"
 expect "přepsání existující poptávky" 409 "$(inquiry rules-test-1 '')"
 expect "veřejný zápis reference" 403 "$(commit "{\"writes\":[{\"update\":{\"name\":\"$N/references/hack\",\"fields\":{\"title\":{\"stringValue\":\"x\"},\"published\":{\"booleanValue\":true},\"featured\":{\"booleanValue\":false},\"categories\":{\"arrayValue\":{}},\"photos\":{\"arrayValue\":{}}}}}]}")"
 expect "veřejný zápis správce" 403 "$(commit "{\"writes\":[{\"update\":{\"name\":\"$N/admins/x@y.cz\",\"fields\":{\"email\":{\"stringValue\":\"x@y.cz\"}}}}]}")"
 expect "veřejná změna nastavení" 403 "$(commit "{\"writes\":[{\"update\":{\"name\":\"$N/settings/site\",\"fields\":{\"categories\":{\"arrayValue\":{}}}}}]}")"
 code -X DELETE -H "Authorization: Bearer owner" "$B/inquiries/rules-test-1" > /dev/null
+code -X DELETE -H "Authorization: Bearer owner" "$B/inquiries/rules-test-7" > /dev/null
 exit $fail

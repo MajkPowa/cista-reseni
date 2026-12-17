@@ -2,16 +2,19 @@
 /**
  * Čistá řešení — Cloud Functions
  *
- * 1) onInquiryCreated   – po uložení poptávky pošle upozornění firmě a potvrzení zákazníkovi.
+ * 1) onInquiryCreated   – po uložení webové poptávky pošle upozornění firmě a potvrzení zákazníkovi.
  * 2) onReferenceDeleted, onDocumentFileDeleted, onReviewDeleted – po smazání reference,
  *    dokumentu nebo recenze odstraní jejich soubory z úložiště.
  *
- * Odesílání e-mailů se zapíná tajným údajem SMTP_URL (Secret Manager), např.
+ * 3) syncMetaLeads – import formulářů a samostatná fronta e-mailů přes podepsané HTTPS.
+ *
+ * Odesílání e-mailů z webu se zapíná tajným údajem SMTP_URL (Secret Manager), např.
  *   smtps://web%40cistareseni.cz:HESLO@mail.nd-webs.cz:465  (nastaví scripts/smtp_setup.js)
  * Dokud má hodnotu "unset", poptávky se jen ukládají a v administraci je u nich
  * uvedeno, že e-mail nebyl odeslán. Postup je v docs/manualy/02-technicka-sprava.md.
  */
 const { onDocumentCreated, onDocumentDeleted } = require('firebase-functions/v2/firestore');
+const { onSchedule } = require('firebase-functions/v2/scheduler');
 const { defineSecret, defineString } = require('firebase-functions/params');
 const { setGlobalOptions, logger } = require('firebase-functions/v2');
 const { initializeApp } = require('firebase-admin/app');
@@ -19,6 +22,7 @@ const { getFirestore, FieldValue } = require('firebase-admin/firestore');
 const { getStorage } = require('firebase-admin/storage');
 const nodemailer = require('nodemailer');
 const { buildNotification, buildConfirmation } = require('./mail');
+const { sendMetaMail, metaMailKey, probe: probeMail } = require('./meta-mail-relay.js');
 
 initializeApp();
 setGlobalOptions({ region: 'europe-west3', maxInstances: 5 });
@@ -50,6 +54,8 @@ exports.onInquiryCreated = onDocumentCreated(
     const snap = event.data;
     if (!snap) return;
     const inquiry = snap.data();
+    // Meta imports enqueue both messages atomically. Never send them through the web SMTP path.
+    if (inquiry.source === 'meta') return;
     const result = { notify: 'skipped', confirm: 'skipped', at: FieldValue.serverTimestamp() };
     const smtpUrl = (SMTP_URL.value() || '').trim();
 
@@ -93,6 +99,20 @@ exports.onInquiryCreated = onDocumentCreated(
     await snap.ref.update({ mail: result });
   },
 );
+
+// Only this worker reads the bound private sheets and processes its own transactional outbox.
+exports.syncMetaLeads = onSchedule({
+  schedule: '* * * * *', timeZone: 'Europe/Prague', maxInstances: 1, concurrency: 1,
+  memory: '256MiB', timeoutSeconds: 240, secrets: [metaMailKey],
+}, async () => {
+  const { run } = require('./meta-leads.js');
+  const { reason } = require('./meta-sheets.js');
+  try {
+    await run(getFirestore(), sendMetaMail, { probeMail });
+  } catch (error) {
+    throw Error('Meta leads: ' + reason(error));
+  }
+});
 
 // Po smazání poptávky odstraní i její přílohy.
 exports.onInquiryDeleted = onDocumentDeleted('inquiries/{inquiryId}', async event => {

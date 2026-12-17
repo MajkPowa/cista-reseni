@@ -73,8 +73,13 @@ service cloud.firestore {
     function optionalText(data, name, limit) {
       return !data.keys().hasAny([name]) || (data[name] is string && data[name].size() <= limit);
     }
+    // PSČ je volitelný text. Mezery jsou jen pro zobrazení a počáteční nuly se zachovají.
+    function validPostalCode(data) {
+      let code = data.get('postalCode', '');
+      return code is string && (code == '' || code.matches('^[0-9]{5}$'));
+    }
     function validInquiry(data) {
-      return data.keys().hasOnly(['service', 'serviceLabel', 'kind', 'program', 'location', 'manufacturer', 'deviceType',
+      return data.keys().hasOnly(['service', 'serviceLabel', 'kind', 'program', 'location', 'postalCode', 'manufacturer', 'deviceType',
                                   'name', 'email', 'phone', 'message', 'page', 'attachments', 'status', 'createdAt'])
         && data.keys().hasAll(['service', 'serviceLabel', 'location', 'name', 'email', 'status', 'createdAt'])
         // „service“ je v jazyce pravidel vyhrazené slovo, proto zápis s hranatými závorkami.
@@ -85,6 +90,7 @@ service cloud.firestore {
         && data.get('attachments', []) is list && data.get('attachments', []).size() <= 5
         && data.serviceLabel is string && data.serviceLabel.size() <= 80
         && data.location is string && data.location.size() > 0 && data.location.size() <= 120
+        && validPostalCode(data)
         && data.name is string && data.name.size() > 0 && data.name.size() <= 100
         && data.email is string && data.email.size() <= 200
         && data.email.matches('^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$')
@@ -127,11 +133,12 @@ service cloud.firestore {
     match /customers/{id} {
       allow read, delete: if isAdmin();
       allow create, update: if isAdmin() && request.resource.data.name is string && request.resource.data.name.size() > 0
-        && request.resource.data.name.size() <= 200;
+        && request.resource.data.name.size() <= 200 && validPostalCode(request.resource.data);
     }
     match /devices/{id} {
       allow read, delete: if isAdmin();
-      allow create, update: if isAdmin() && request.resource.data.customerId is string && request.resource.data.customerId.size() > 0;
+      allow create, update: if isAdmin() && request.resource.data.customerId is string && request.resource.data.customerId.size() > 0
+        && validPostalCode(request.resource.data);
     }
     match /jobs/{id} {
       allow read, delete: if isAdmin();

@@ -1,6 +1,6 @@
 /*
  * Čistá řešení — CRM.
- * Zákazníci, zařízení, zakázky, úkoly, servisní programy a poptávky z webu.
+ * Zákazníci, zařízení, zakázky, úkoly, servisní programy a poptávky z webu a Meta.
  * Přihlášení i seznam uživatelů jsou společné se Správou webu (Firebase Auth + admins/{e-mail}).
  * Bez sestavovacího kroku: čistý ES modul. Data se načtou jednou přes onSnapshot
  * a filtrují se v paměti; díky místní mezipaměti Firestore jsou změny vidět okamžitě.
@@ -12,7 +12,7 @@ import {
 } from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-auth.js';
 import {
   getFirestore, connectFirestoreEmulator, collection, doc, getDoc, setDoc, updateDoc, deleteDoc,
-  onSnapshot, query, orderBy, limit, serverTimestamp, writeBatch
+  onSnapshot, query, orderBy, limit, serverTimestamp, writeBatch, runTransaction
 } from 'https://www.gstatic.com/firebasejs/13.3.0/firebase-firestore.js';
 import {
   getStorage, connectStorageEmulator, ref as storageRef, getDownloadURL
@@ -56,6 +56,19 @@ const present = children => children.flat(Infinity).filter(child => child != nul
 const fill = (node, ...children) => node.replaceChildren(...present(children));
 const normalize = value => String(value || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
 const clean = value => String(value ?? '').trim();
+const validPostalCode = value => !clean(value) || /^\d{3}\s?\d{2}$/.test(clean(value));
+const compactPostalCode = value => clean(value).replace(/\s/g, '');
+const formatPostalCode = value => clean(value).replace(/^(\d{3})\s?(\d{2})$/, '$1 $2');
+const locality = (code, city) => [formatPostalCode(code), clean(city)].filter(Boolean).join(' ');
+const customerTown = customer => locality(customer?.postalCode, customer?.city);
+const inquiryPlace = inquiry => locality(inquiry?.postalCode, inquiry?.location);
+const searchable = value => normalize(value).trim().replace(/\s+/g, ' ').replace(/\b(\d{3}) (\d{2})\b/g, '$1$2');
+// Obec se dá napsat před i za PSČ.
+function matchesSearch(text, needle) {
+  if (text.includes(needle)) return true;
+  const reversed = /^(.+) (\d{5})$/.exec(needle);
+  return !!reversed && text.includes(`${reversed[2]} ${reversed[1]}`);
+}
 const toDate = value => value && typeof value.toDate === 'function' ? value.toDate() : null;
 const millis = value => toDate(value)?.getTime() || 0;
 const collator = new Intl.Collator('cs', { sensitivity: 'base', numeric: true });
@@ -85,6 +98,7 @@ const ICONS = {
   help: ['M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18z', 'M9.5 9.3a2.6 2.6 0 1 1 3.7 2.4c-.8.4-1.2 1-1.2 1.8', 'M12 17h.01'],
   user: ['M12 12a4 4 0 1 0 0-8 4 4 0 0 0 0 8z', 'M4.5 20.5c.8-3.6 3.8-5.5 7.5-5.5s6.7 1.9 7.5 5.5'],
   download: ['M12 4v11', 'm7 11 5 5 5-5', 'M5 20h14'],
+  upload: ['M12 4v12', 'm7 9 5-5 5 5', 'M5 20h14'],
   external: ['M14 4h6v6', 'M20 4l-9 9', 'M18 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1h5'],
   logout: ['M10 4H6a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h4', 'm15 8 4 4-4 4', 'M19 12H9'],
   clip: ['M20 11.5 12.5 19a5 5 0 0 1-7-7l8-8a3.3 3.3 0 0 1 4.7 4.7l-8 8a1.7 1.7 0 0 1-2.4-2.4l7.3-7.3']
@@ -300,10 +314,14 @@ async function enter(user) {
 // STAV APLIKACE A ČÍSELNÍKY
 // =====================================================================
 const state = { customers: [], devices: [], jobs: [], tasks: [], activities: [], inquiries: [], admins: [] };
+let customerIndex = new Map();
+let customersSynced = false;
+let activeImport = null;
 const loaded = new Set();
 const ready = () => loaded.size === Object.keys(state).length;
 // Filtry a hledání přežijí přechod mezi obrazovkami.
-const ui = { jobStage: 'open', jobSearch: '', customerSearch: '', customerType: 'all', program: 'all', taskFilter: 'open', inquiryFilter: 'open' };
+const customerPageSize = 100;
+const ui = { jobStage: 'open', jobSearch: '', customerSearch: '', customerType: 'all', customerLimit: customerPageSize, serviceSearch: '', program: 'all', taskFilter: 'open', inquiryFilter: 'open' };
 
 const STAGES = [['lead', 'Poptávka'], ['quote', 'Nabídka'], ['scheduled', 'Naplánováno'], ['done', 'Hotovo'], ['invoiced', 'Fakturováno'], ['lost', 'Nerealizováno']];
 const STAGE_LABEL = Object.fromEntries(STAGES);
@@ -324,13 +342,35 @@ const INQUIRY_KIND_LABEL = { realizace: 'Realizace', servis: 'Servis', pravideln
 const SERVICES = Object.entries(config.services);
 const serviceName = key => config.services[key] || '';
 const inquiryService = inquiry => config.services[inquiry.service] || inquiry.serviceLabel || 'Poptávka';
+const inquirySource = inquiry => inquiry.source === 'meta' ? 'Meta' : 'Web';
 // Poptávka z anglické nebo maďarské verze webu: jazyk se pozná z adresy stránky, ze které přišla.
 const inquiryLanguage = inquiry => ({ en: 'angličtina', hu: 'maďarština' })[(/\/(en|hu)\//.exec(inquiry.page || '') || [])[1]] || '';
 
 const me = () => auth.currentUser?.email || '';
-const find = (name, id) => id ? state[name].find(item => item.id === id) || null : null;
+function find(name, id) {
+  if (!id) return null;
+  return (name === 'customers' ? customerIndex.get(id) : state[name].find(item => item.id === id)) || null;
+}
+function countsByCustomer(items) {
+  const counts = new Map();
+  for (const { customerId } of items) counts.set(customerId, (counts.get(customerId) || 0) + 1);
+  return counts;
+}
 const isOpenJob = job => !CLOSED_STAGES.includes(job.stage);
 const deviceLabel = device => [device.manufacturer, device.model].filter(Boolean).join(' ') || 'Zařízení';
+function servicePlace(device) {
+  if (!device) return '';
+  // Samostatné umístění zařízení nikdy nekombinujeme s PSČ sídla zákazníka.
+  const place = locality(device.postalCode, device.location);
+  if (place) return place;
+  const customer = find('customers', device.customerId);
+  return [customer?.address, customerTown(customer)].filter(Boolean).join(', ');
+}
+const deviceDescription = device => [deviceLabel(device), servicePlace(device)].filter(Boolean).join(' · ');
+function jobPlace(job) {
+  const device = find('devices', job.deviceId);
+  return locality(device?.postalCode, device?.location) || inquiryPlace(find('inquiries', job.inquiryId)) || customerTown(find('customers', job.customerId));
+}
 const hasService = device => (device.program && device.program !== 'none') || isDay(device.nextServiceAt);
 const openVisit = device => state.tasks.find(task => task.kind === 'service_visit' && !task.done && task.deviceId === device.id) || null;
 const jobOfInquiry = inquiry => state.jobs.find(job => job.inquiryId === inquiry.id) || null;
@@ -341,6 +381,11 @@ const compareTasks = (a, b) => dueKey(a.dueDate).localeCompare(dueKey(b.dueDate)
 const compareJobs = (a, b) => dueKey(a.dueDate).localeCompare(dueKey(b.dueDate)) || millis(b.updatedAt) - millis(a.updatedAt);
 
 function resetData() {
+  activeImport?.abort();
+  activeImport = null;
+  customersSynced = false;
+  customerIndex.clear();
+  Object.assign(ui, { jobSearch: '', customerSearch: '', serviceSearch: '', customerLimit: customerPageSize });
   for (const name of Object.keys(state)) state[name] = [];
   loaded.clear();
   current = null;
@@ -363,10 +408,15 @@ function startListening() {
   // Ukázkový účet seznam uživatelů číst nesmí; uvidí jen sám sebe.
   if (demo) { delete sources.admins; state.admins = [{ id: me(), role: 'demo' }]; loaded.add('admins'); }
   for (const [name, source] of Object.entries(sources)) {
-    unsubscribers.push(onSnapshot(source, snapshot => {
-      state[name] = snapshot.docs.map(item => ({ id: item.id, ...item.data({ serverTimestamps: 'estimate' }) }));
+    unsubscribers.push(onSnapshot(source, { includeMetadataChanges: name === 'customers' }, snapshot => {
+      state[name] = snapshot.docs.map(item => ({ ...item.data({ serverTimestamps: 'estimate' }), id: item.id }));
+      if (name === 'customers') {
+        customersSynced = !snapshot.metadata.fromCache;
+        customerIndex = new Map(state.customers.map(customer => [customer.id, customer]));
+      }
       arrived(name);
     }, error => {
+      if (name === 'customers') customersSynced = false;
       console.error(name, error);
       // Jedna hláška stačí; aplikace se i tak otevře s tím, co se načíst podařilo.
       if (!warned) { warned = true; toast(error.code === 'permission-denied' ? 'Část dat se nepodařilo načíst – chybí oprávnění.' : explain(error), 'error'); }
@@ -386,7 +436,8 @@ function arrived(name) {
   requestAnimationFrame(() => { refreshQueued = false; refresh(); });
 }
 function refresh() {
-  if ($('#view-main').hidden) return;
+  // Během importu dál přijímáme změny, seznam překreslíme jednou po zavření dialogu.
+  if ($('#view-main').hidden || activeImport) return;
   current?.update();
   updateBadges();
 }
@@ -497,6 +548,15 @@ function control(label, element, hint = '') {
   return h('div', { class: 'field' }, [h('label', { for: element.id, text: label }), element, hint && h('p', { class: 'hint', text: hint })]);
 }
 const textInput = (value = '', attributes = {}) => h('input', { type: 'text', autocomplete: 'off', maxlength: 200, value: value || '', ...attributes });
+function postalInput(value = '') {
+  const input = textInput(formatPostalCode(value), { inputmode: 'numeric', placeholder: '390 03', pattern: '\\s*(?:\\d{3}\\s?\\d{2})?\\s*' });
+  const validate = () => input.setCustomValidity(validPostalCode(input.value) ? '' : 'Zadejte pět číslic, například 390 03, nebo PSČ ponechte prázdné.');
+  input.addEventListener('input', validate);
+  input.addEventListener('invalid', validate);
+  input.addEventListener('blur', () => { input.value = formatPostalCode(input.value); validate(); });
+  validate();
+  return input;
+}
 const dateInput = (value = '') => h('input', { type: 'date', value: isDay(value) ? value : '' });
 function textarea(value = '', attributes = {}) {
   const node = h('textarea', { rows: 3, maxlength: 4000, ...attributes });
@@ -525,23 +585,24 @@ function chipRow(node, items, active, onPick) {
 }
 
 // Výběr zákazníka s hledáním; umí i založit nového přímo ve formuláři.
-const customerHaystack = customer => normalize([customer.name, customer.contactPerson, customer.city, customer.address, customer.phone, customer.email].join(' ')) + ' ' + String(customer.phone || '').replace(/\s/g, '');
+const customerHaystack = customer => searchable([customer.name, customer.contactPerson, customer.address, customerTown(customer), customer.phone, customer.email, String(customer.phone || '').replace(/\s/g, '')].join(' '));
 function customerPicker({ id = '', allowNew = false, required = false, onChange = () => {} } = {}) {
   let chosen = find('customers', id);
   let draft = false;
   const box = h('div', { class: 'picker' });
-  const search = h('input', { type: 'search', autocomplete: 'off', placeholder: 'Hledat jméno, obec, telefon…', 'aria-label': 'Hledat zákazníka' });
+  const search = h('input', { type: 'search', autocomplete: 'off', placeholder: 'Jméno, obec, PSČ, telefon…', 'aria-label': 'Hledat zákazníka' });
   const results = h('div', { class: 'picker-results' });
   const message = h('p', { class: 'form-message', role: 'alert', hidden: true });
   const fields = {
     name: textInput('', { required: true, maxlength: 160 }),
     phone: h('input', { type: 'tel', autocomplete: 'off', maxlength: 40 }),
     email: h('input', { type: 'email', autocomplete: 'off', maxlength: 200 }),
-    city: textInput('', { maxlength: 120 })
+    city: textInput('', { maxlength: 120 }),
+    postalCode: postalInput()
   };
   const matches = () => {
-    const needle = normalize(search.value.trim());
-    return state.customers.filter(customer => !needle || customerHaystack(customer).includes(needle)).sort(byName).slice(0, 6);
+    const needle = searchable(search.value);
+    return state.customers.filter(customer => !needle || matchesSearch(customerHaystack(customer), needle)).sort(byName).slice(0, 6);
   };
   const pick = customer => { chosen = customer; render(); onChange(); };
   function renderResults() {
@@ -550,7 +611,7 @@ function customerPicker({ id = '', allowNew = false, required = false, onChange 
     fill(results,
       found.map(customer => h('button', { type: 'button', class: 'picker-option', onclick: () => pick(customer) }, [
         h('strong', { text: customer.name }),
-        h('span', { class: 'row-sub', text: [customer.city, customer.phone].filter(Boolean).join(' · ') })
+        h('span', { class: 'row-sub', text: [customerTown(customer), customer.phone].filter(Boolean).join(' · ') })
       ])),
       !found.length && h('p', { class: 'hint', text: typed ? 'Tomuto hledání neodpovídá žádný zákazník.' : 'Zatím nemáte žádného zákazníka.' }),
       allowNew && h('button', { type: 'button', class: 'picker-option picker-new', onclick: () => { draft = true; fields.name.value = typed; render(); fields.name.focus(); } }, [
@@ -562,7 +623,7 @@ function customerPicker({ id = '', allowNew = false, required = false, onChange 
     message.hidden = true;
     if (chosen) {
       fill(box, h('div', { class: 'picker-chosen' }, [
-        h('span', { class: 'row-main' }, [h('strong', { text: chosen.name }), h('span', { class: 'row-sub', text: [chosen.city, chosen.phone].filter(Boolean).join(' · ') })]),
+        h('span', { class: 'row-main' }, [h('strong', { text: chosen.name }), h('span', { class: 'row-sub', text: [customerTown(chosen), chosen.phone].filter(Boolean).join(' · ') })]),
         h('button', { type: 'button', class: 'btn btn-small', text: 'Změnit', onclick: () => { chosen = null; render(); search.focus(); onChange(); } })
       ]), message);
     } else if (draft) {
@@ -570,7 +631,7 @@ function customerPicker({ id = '', allowNew = false, required = false, onChange 
         h('p', { class: 'picker-draft-title', text: 'Nový zákazník' }),
         control('Jméno nebo název', fields.name),
         row(control('Telefon', fields.phone), control('E-mail', fields.email)),
-        control('Obec', fields.city),
+        row(control('Obec', fields.city), control('PSČ', fields.postalCode)),
         h('button', { type: 'button', class: 'link', text: 'Vybrat existujícího zákazníka', onclick: () => { draft = false; render(); search.focus(); } })
       ]), message);
     } else {
@@ -591,7 +652,7 @@ function customerPicker({ id = '', allowNew = false, required = false, onChange 
     node: h('fieldset', { class: 'field' }, [h('legend', { text: required ? 'Zákazník' : 'Zákazník (nepovinné)' }), box]),
     value: () => ({
       id: chosen?.id || '', name: chosen?.name || '',
-      draft: !chosen && draft ? { name: clean(fields.name.value), phone: clean(fields.phone.value), email: clean(fields.email.value), city: clean(fields.city.value) } : null
+      draft: !chosen && draft ? { name: clean(fields.name.value), phone: clean(fields.phone.value), email: clean(fields.email.value), city: clean(fields.city.value), postalCode: compactPostalCode(fields.postalCode.value) } : null
     }),
     validate() {
       if (!required || chosen || draft) return true;
@@ -602,7 +663,7 @@ function customerPicker({ id = '', allowNew = false, required = false, onChange 
     }
   };
 }
-const blankCustomer = () => ({ name: '', type: 'household', contactPerson: '', phone: '', email: '', address: '', city: '', note: '' });
+const blankCustomer = () => ({ name: '', type: 'household', contactPerson: '', phone: '', email: '', address: '', city: '', postalCode: '', note: '' });
 
 // =====================================================================
 // SPOLEČNÉ STAVEBNÍ PRVKY OBRAZOVEK
@@ -639,7 +700,7 @@ function jobCard(job, { showCustomer = true } = {}) {
   const overdue = isOpenJob(job) && isDay(job.dueDate) && job.dueDate < today();
   return h('a', { class: 'row job-card', href: `#/zakazky/${job.id}` }, [
     h('span', { class: 'job-top' }, [h('strong', { text: job.title || 'Zakázka' }), stagePill(job.stage)]),
-    h('span', { class: 'row-sub', text: [showCustomer && job.customerName, serviceName(job.type)].filter(Boolean).join(' · ') }),
+    h('span', { class: 'row-sub', text: [showCustomer && job.customerName, jobPlace(job), serviceName(job.type)].filter(Boolean).join(' · ') }),
     h('span', { class: 'job-bottom' }, [
       h('span', { class: `job-due${overdue ? ' is-overdue' : ''}` }, job.dueDate ? [smallIcon('calendar'), dueLabel(job.dueDate)] : []),
       h('span', { class: 'job-value', text: money(job.value) })
@@ -648,7 +709,8 @@ function jobCard(job, { showCustomer = true } = {}) {
 }
 function taskRow(task, { showCustomer = true } = {}) {
   const overdue = !task.done && isDay(task.dueDate) && task.dueDate < today();
-  const sub = [task.kind === 'service_visit' && 'Servisní návštěva', showCustomer && task.customerName, task.assignee && task.assignee !== me() && shortUser(task.assignee)].filter(Boolean).join(' · ');
+  const visit = task.kind === 'service_visit';
+  const sub = [visit && 'Servisní návštěva', showCustomer && task.customerName, visit && servicePlace(find('devices', task.deviceId)), task.assignee && task.assignee !== me() && shortUser(task.assignee)].filter(Boolean).join(' · ');
   return h('div', { class: `task${task.done ? ' is-done' : ''}${overdue ? ' is-overdue' : ''}` }, [
     h('button', {
       type: 'button', class: 'task-check', role: 'checkbox', 'aria-checked': String(!!task.done),
@@ -663,7 +725,7 @@ function taskRow(task, { showCustomer = true } = {}) {
 function inquiryRow(inquiry) {
   return h('a', { class: `row inquiry-row${inquiry.status === 'new' ? ' is-new' : ''}`, href: `#/poptavky/${inquiry.id}` }, [
     h('span', { class: 'job-top' }, [h('strong', { text: inquiry.name || 'Bez jména' }), statusPill(inquiry.status)]),
-    h('span', { class: 'row-sub', text: [inquiryService(inquiry), inquiry.location, inquiryLanguage(inquiry)].filter(Boolean).join(' · ') }),
+    h('span', { class: 'row-sub', text: [inquirySource(inquiry), inquiryService(inquiry), inquiryPlace(inquiry), inquiryLanguage(inquiry)].filter(Boolean).join(' · ') }),
     inquiry.message && h('span', { class: 'row-text', text: inquiry.message }),
     h('span', { class: 'row-date', text: formatDateTime(inquiry.createdAt) })
   ]);
@@ -798,7 +860,7 @@ function scheduleService(device) {
   }), dueDate ? `Servisní návštěva naplánována na ${formatDay(dueDate)}.` : 'Servisní návštěva přidána mezi úkoly (bez termínu).');
 }
 
-// Převod poptávky z webu na zákazníka a zakázku.
+// Převod poptávky na zákazníka a zakázku.
 const emailKey = value => String(value || '').trim().toLowerCase();
 const phoneKey = value => String(value || '').replace(/[^\d+]/g, '').replace(/^(\+|00)420/, '');
 function matchCustomer(inquiry) {
@@ -820,11 +882,13 @@ function convertInquiry(inquiry) {
     customer = { id: newId('customers'), name };
     operations.push(batch => batch.set(refOf('customers', customer.id), {
       ...blankCustomer(), name, type: inquiry.service === 'cov_firmy' ? 'company' : 'household',
-      email: clean(inquiry.email), phone: clean(inquiry.phone), city: clean(inquiry.location), ...created()
+      email: clean(inquiry.email), phone: clean(inquiry.phone), city: clean(inquiry.location),
+      postalCode: validPostalCode(inquiry.postalCode) ? compactPostalCode(inquiry.postalCode) : '', ...created()
     }));
   }
   const note = [
     clean(inquiry.message),
+    inquiryPlace(inquiry) && `Místo zakázky – ${inquiryPlace(inquiry)}`,
     inquiry.manufacturer && `Výrobce: ${clean(inquiry.manufacturer)}`,
     inquiry.deviceType && `Typ zařízení: ${clean(inquiry.deviceType)}`,
     INQUIRY_KIND_LABEL[inquiry.kind] && `Druh poptávky: ${INQUIRY_KIND_LABEL[inquiry.kind]}`,
@@ -837,7 +901,7 @@ function convertInquiry(inquiry) {
       type: config.services[inquiry.service] ? inquiry.service : 'poradit', stage: 'lead', value: 0, dueDate: '', assignee: '',
       note, inquiryId: inquiry.id, ...created()
     }),
-    addActivity(customer.id, 'system', `Převedeno z poptávky z webu: ${label}`, jobId),
+    addActivity(customer.id, 'system', `Převedeno z poptávky (${inquirySource(inquiry)}) – ${label}`, jobId),
     batch => batch.update(refOf('inquiries', inquiry.id), { status: 'in_progress', ...stamp() })
   );
   commit(writeAll(operations).finally(() => converting.delete(inquiry.id)), 'Poptávka převedena na zakázku.');
@@ -860,19 +924,87 @@ function attachmentLink(file) {
   return link;
 }
 
+// Náhled určí jednoznačné shody. Před zápisem znovu zkontrolujeme identitu i prázdné PSČ.
+async function saveImportedBatch(rows, canSave) {
+  if (!canSave()) throw new Error('Zkontrolujte přihlášení a připojení k internetu.');
+  if (!rows.length || rows.length > 50) throw new Error('Neplatná velikost dávky.');
+  const refs = rows.map(row => {
+    const id = row.updatePostalCodeOf || row.importId;
+    if (typeof id !== 'string' || id.includes('/') || !id || (!row.updatePostalCodeOf && !/^imp-[a-f0-9]{64}$/.test(id))) {
+      throw new Error('Neplatný identifikátor zákazníka.');
+    }
+    return refOf('customers', id);
+  });
+  return runTransaction(db, async transaction => {
+    const snapshots = await Promise.all(refs.map(ref => transaction.get(ref)));
+    if (!canSave()) throw new Error('Import byl přerušen. Zkontrolujte přihlášení a připojení.');
+    const saved = new Set();
+    const result = { created: 0, updated: 0, skipped: 0 };
+    rows.forEach((row, i) => {
+      const ref = refs[i];
+      const original = snapshots[i].data();
+      const postalCode = compactPostalCode(row.postalCode);
+      if (saved.has(ref.id) || !validPostalCode(row.postalCode)) { result.skipped++; return; }
+      if (row.updatePostalCodeOf) {
+        const same = original && row.expected && ['name', 'phone', 'email', 'address', 'city'].every(key => (original[key] ?? '') === row.expected[key]);
+        if (!same || clean(original.postalCode) || !postalCode) { result.skipped++; return; }
+        transaction.update(ref, { postalCode, ...stamp() });
+        result.updated++;
+      } else {
+        // Stabilní ID vylučuje přepsání dříve importovaného kontaktu i při opakování dávky.
+        if (original || !clean(row.name) || !Object.hasOwn(CUSTOMER_TYPE_LABEL, row.type)) { result.skipped++; return; }
+        const contact = Object.fromEntries(Object.keys(blankCustomer()).map(key => [key, clean(row[key])]));
+        transaction.set(ref, { ...contact, postalCode, ...created() });
+        result.created++;
+      }
+      saved.add(ref.id);
+    });
+    return result;
+  });
+}
+
+async function importCustomers() {
+  if (activeImport) return;
+  const uid = auth.currentUser?.uid;
+  if (!uid || (!demo && (!customersSynced || !navigator.onLine))) {
+    return toast('Import vyžaduje připojení k internetu a načtený seznam zákazníků.', 'warn');
+  }
+  const controller = new AbortController();
+  activeImport = controller;
+  const currentUser = () => activeImport === controller && !controller.signal.aborted && auth.currentUser?.uid === uid;
+  const canSave = () => currentUser() && !demo && customersSynced && navigator.onLine;
+  const onClose = () => {
+    if (activeImport !== controller) return;
+    activeImport = null;
+    if (!controller.signal.aborted) refresh();
+  };
+  try {
+    const { openContactImport } = await import('./contact-import.js');
+    if (currentUser()) openContactImport({
+      getCustomers: () => currentUser() ? [...state.customers] : [],
+      saveBatch: rows => saveImportedBatch(rows, canSave),
+      formatPostalCode, demo, signal: controller.signal, onClose
+    });
+  } catch {
+    if (currentUser()) toast('Import se nepodařilo otevřít. Obnovte stránku a zkuste to znovu.', 'error');
+    onClose();
+  }
+}
+
 function exportCustomers() {
   if (!state.customers.length) return toast('Zatím není co exportovat.', 'warn');
   // Buňky začínající znakem vzorce dostanou apostrof, aby je tabulkový program nespustil.
   const cell = value => {
-    let text = String(value ?? '').replace(/\r?\n/g, ' ');
-    if (/^[=@\t]/.test(text) || (/^[+-]/.test(text) && !/^[+-]?[\d\s().-]+$/.test(text))) text = `'${text}`;
+    let text = String(value ?? '').replace(/\r\n?|\n/g, ' ');
+    if (/^\s*[=@\t]/.test(text) || (/^\s*[+-]/.test(text) && !/^[+-]?[\d\s().-]+$/.test(text))) text = `'${text}`;
     return `"${text.replace(/"/g, '""')}"`;
   };
-  const count = (name, id) => state[name].filter(item => item.customerId === id).length;
-  const header = ['Název', 'Typ', 'Kontaktní osoba', 'Telefon', 'E-mail', 'Adresa', 'Obec', 'Poznámka', 'Počet zařízení', 'Počet zakázek'];
+  const deviceCounts = countsByCustomer(state.devices);
+  const jobCounts = countsByCustomer(state.jobs);
+  const header = ['Název', 'Typ', 'Kontaktní osoba', 'Telefon', 'E-mail', 'Adresa', 'Obec', 'PSČ', 'Poznámka', 'Počet zařízení', 'Počet zakázek'];
   const lines = [...state.customers].sort(byName).map(customer => [
     customer.name, CUSTOMER_TYPE_LABEL[customer.type] || customer.type, customer.contactPerson, customer.phone, customer.email,
-    customer.address, customer.city, customer.note, count('devices', customer.id), count('jobs', customer.id)
+    customer.address, customer.city, formatPostalCode(customer.postalCode), customer.note, deviceCounts.get(customer.id) || 0, jobCounts.get(customer.id) || 0
   ].map(cell).join(';'));
   const blob = new Blob(['﻿' + [header.map(cell).join(';'), ...lines].join('\r\n')], { type: 'text/csv;charset=utf-8' });
   const link = h('a', { href: URL.createObjectURL(blob), download: `zakaznici-${today()}.csv` });
@@ -892,13 +1024,15 @@ function openCustomerForm(customer = null) {
   const email = h('input', { type: 'email', autocomplete: 'off', maxlength: 200, value: customer?.email || '' });
   const address = textInput(customer?.address, { placeholder: 'Ulice a číslo popisné' });
   const city = textInput(customer?.city, { maxlength: 120 });
+  const postalCode = postalInput(customer?.postalCode);
   const note = textarea(customer?.note);
   openSheet({
     title: customer ? 'Upravit zákazníka' : 'Nový zákazník',
     body: [
       control('Jméno nebo název', name), control('Typ zákazníka', type), control('Kontaktní osoba', contactPerson),
       row(control('Telefon', phone), control('E-mail', email)),
-      row(control('Adresa', address), control('Obec', city)),
+      control('Adresa', address),
+      row(control('Obec', city), control('PSČ', postalCode)),
       control('Poznámka', note)
     ],
     focus: customer ? null : name,
@@ -907,7 +1041,7 @@ function openCustomerForm(customer = null) {
     onSubmit: () => {
       const data = {
         name: clean(name.value), type: type.value, contactPerson: clean(contactPerson.value), phone: clean(phone.value),
-        email: clean(email.value), address: clean(address.value), city: clean(city.value), note: clean(note.value)
+        email: clean(email.value), address: clean(address.value), city: clean(city.value), postalCode: compactPostalCode(postalCode.value), note: clean(note.value)
       };
       if (!data.name) { name.focus(); return false; }
       if (!customer) {
@@ -933,6 +1067,7 @@ function openDeviceForm(customer, device = null) {
   const model = textInput(device?.model, { maxlength: 160, placeholder: 'Např. AS-VARIOcomp 5K' });
   const capacity = textInput(device?.capacity, { maxlength: 60, placeholder: 'Např. 5 EO' });
   const place = textInput(device?.location, { maxlength: 160, placeholder: 'Kde zařízení stojí' });
+  const postalCode = postalInput(device?.postalCode);
   const [savedYear, savedMonth] = /^\d{4}-\d{2}$/.test(device?.installedAt || '') ? device.installedAt.split('-') : ['', ''];
   const thisYear = new Date().getFullYear();
   const month = selectOf([['', '—'], ...['leden', 'únor', 'březen', 'duben', 'květen', 'červen', 'červenec', 'srpen', 'září', 'říjen', 'listopad', 'prosinec'].map((label, index) => [pad(index + 1), label])], savedMonth);
@@ -950,7 +1085,9 @@ function openDeviceForm(customer, device = null) {
     body: [
       h('p', { class: 'sheet-context', text: `Zákazník: ${customer.name}` }),
       row(control('Výrobce', manufacturer), control('Model', model)),
-      row(control('Kapacita', capacity), control('Umístění', place)),
+      control('Kapacita', capacity),
+      row(control('Umístění', place), control('PSČ zařízení', postalCode)),
+      h('p', { class: 'hint', text: 'Pokud zařízení stojí na adrese zákazníka, nechte umístění i PSČ prázdné. Pro jiné místo vyplňte obě pole.' }),
       row(control('Instalace – měsíc', month), control('Instalace – rok', year)),
       control('Servisní program', program),
       row(control('Poslední servis', last), control('Další servis', next, 'Dopočítá se podle programu, lze upravit.')),
@@ -962,7 +1099,7 @@ function openDeviceForm(customer, device = null) {
     onSubmit: () => {
       const data = {
         customerId: customer.id, customerName: customer.name,
-        manufacturer: clean(manufacturer.value), model: clean(model.value), capacity: clean(capacity.value), location: clean(place.value),
+        manufacturer: clean(manufacturer.value), model: clean(model.value), capacity: clean(capacity.value), location: clean(place.value), postalCode: compactPostalCode(postalCode.value),
         installedAt: month.value && year.value ? `${year.value}-${month.value}` : '',
         program: program.value, lastServiceAt: last.value, nextServiceAt: next.value, note: clean(note.value)
       };
@@ -982,7 +1119,7 @@ function openJobForm(job = null, preset = {}) {
     const customerId = picker.value().id;
     const options = state.devices.filter(item => customerId && item.customerId === customerId);
     fill(device, h('option', { value: '', text: options.length ? 'Bez vazby na zařízení' : 'Zákazník zatím nemá žádné zařízení' }),
-      options.map(item => h('option', { value: item.id, text: [deviceLabel(item), item.location].filter(Boolean).join(' · ') })));
+      options.map(item => h('option', { value: item.id, text: deviceDescription(item) })));
     device.value = options.some(item => item.id === deviceId) ? deviceId : '';
     device.disabled = !options.length;
   }
@@ -1088,7 +1225,7 @@ function screenDashboard() {
     ]),
     stats,
     section('Dnes a po termínu', tasks, moreLink('Všechny úkoly', '#/ukoly')),
-    section('Nové poptávky z webu', inquiries, moreLink('Všechny poptávky', '#/poptavky')),
+    section('Nové poptávky', inquiries, moreLink('Všechny poptávky', '#/poptavky')),
     section('Nejbližší servisy', services, moreLink('Servis', '#/servis'))
   ]);
   const stat = (href, iconName, number, label, sub, alert = false) => h('a', { class: `stat${alert ? ' is-alert' : ''}`, href }, [
@@ -1105,17 +1242,17 @@ function screenDashboard() {
     const soonService = serviced.filter(device => device.nextServiceAt >= day && device.nextServiceAt <= horizon).length;
     const openJobs = state.jobs.filter(isOpenJob);
     fill(stats,
-      stat('#/poptavky', 'inbox', fresh.length, 'Nové poptávky z webu', fresh.length ? 'čekají na vyřízení' : 'vše vyřízeno', fresh.length > 0),
+      stat('#/poptavky', 'inbox', fresh.length, 'Nové poptávky', fresh.length ? 'čekají na vyřízení' : 'vše vyřízeno', fresh.length > 0),
       stat('#/ukoly', 'tasks', due.length, 'Úkoly na dnešek', overdueTasks ? `z toho ${overdueTasks} po termínu` : 'nic po termínu', overdueTasks > 0),
       stat('#/servis', 'wrench', soonService + overdueService, 'Servisy do 30 dnů', overdueService ? `z toho ${overdueService} po termínu` : 'nic po termínu', overdueService > 0),
       stat('#/zakazky', 'jobs', openJobs.length, 'Otevřené zakázky', money(openJobs.reduce((sum, job) => sum + (Number(job.value) || 0), 0)))
     );
     fill(tasks, due.length ? due.map(task => taskRow(task)) : emptyState('Na dnešek nemáte žádný úkol a nic není po termínu.', 'Přidat úkol', () => openTaskForm()));
-    fill(inquiries, fresh.length ? fresh.slice(0, 5).map(inquiryRow) : h('p', { class: 'empty', text: 'Žádná nová poptávka. Jakmile ji někdo na webu odešle, objeví se tady.' }));
+    fill(inquiries, fresh.length ? fresh.slice(0, 5).map(inquiryRow) : h('p', { class: 'empty', text: 'Žádná nová poptávka.' }));
     fill(services, serviced.length
       ? serviced.slice(0, 5).map(device => h('a', { class: `row service-row${device.nextServiceAt < day ? ' is-overdue' : ''}`, href: '#/servis' }, [
         h('span', { class: 'job-top' }, [h('strong', { text: device.customerName || 'Zákazník' }), programBadge(device.program)]),
-        h('span', { class: 'row-sub', text: [deviceLabel(device), device.location].filter(Boolean).join(' · ') }),
+        h('span', { class: 'row-sub', text: deviceDescription(device) }),
         h('span', { class: 'service-date' }, [smallIcon('calendar'), serviceDateText(device)])
       ]))
       : emptyState('Zatím není naplánovaný žádný servis. Termíny se objeví, jakmile zařízení zákazníka dostane servisní program.', 'Přejít na zákazníky', () => go('#/zakaznici')));
@@ -1126,7 +1263,7 @@ function screenDashboard() {
 // ----- Zakázky -----
 function screenJobs() {
   const chips = h('div', { class: 'chips chips-scroll jobs-chips', role: 'group', 'aria-label': 'Fáze zakázky' });
-  const search = h('input', { type: 'search', id: 'job-search', placeholder: 'Název, zákazník, poznámka…', value: ui.jobSearch });
+  const search = h('input', { type: 'search', id: 'job-search', placeholder: 'Název, zákazník, obec, PSČ, poznámka…', value: ui.jobSearch });
   const content = h('div', { class: 'jobs-content' });
   const node = h('div', { class: 'stack' }, [
     h('div', { class: 'field search-field' }, [h('label', { for: 'job-search', class: 'visually-hidden', text: 'Hledat zakázku' }), search]),
@@ -1140,7 +1277,7 @@ function screenJobs() {
     return h('article', { class: 'board-card' }, [
       h('a', { class: 'board-link', href: `#/zakazky/${job.id}` }, [
         h('strong', { text: job.title || 'Zakázka' }),
-        h('span', { class: 'row-sub', text: [job.customerName, serviceName(job.type)].filter(Boolean).join(' · ') }),
+        h('span', { class: 'row-sub', text: [job.customerName, jobPlace(job), serviceName(job.type)].filter(Boolean).join(' · ') }),
         h('span', { class: 'job-bottom' }, [
           h('span', { class: `job-due${overdue ? ' is-overdue' : ''}` }, job.dueDate ? [smallIcon('calendar'), dueLabel(job.dueDate)] : []),
           h('span', { class: 'job-value', text: money(job.value) })
@@ -1150,13 +1287,13 @@ function screenJobs() {
     ]);
   };
   function update() {
-    const needle = normalize(ui.jobSearch.trim());
-    const found = state.jobs.filter(job => !needle || normalize([job.title, job.customerName, serviceName(job.type), job.note].join(' ')).includes(needle)).sort(compareJobs);
+    const needle = searchable(ui.jobSearch);
+    const found = state.jobs.filter(job => !needle || matchesSearch(searchable([job.title, job.customerName, jobPlace(job), serviceName(job.type), job.note].join(' ')), needle)).sort(compareJobs);
     const inStage = key => found.filter(job => key === 'all' || (key === 'open' ? isOpenJob(job) : job.stage === key));
     chipRow(chips, [['open', 'Otevřené', inStage('open').length], ...STAGES.map(([key, label]) => [key, label, inStage(key).length]), ['all', 'Vše', found.length]],
       ui.jobStage, key => { ui.jobStage = key; update(); });
     node.classList.toggle('is-board', desktop.matches);
-    if (!state.jobs.length) return fill(content, emptyState('Zatím tu není žádná zakázka. Založte první, nebo převeďte poptávku z webu.', 'Nová zakázka', () => openJobForm()));
+    if (!state.jobs.length) return fill(content, emptyState('Zatím tu není žádná zakázka. Založte první, nebo převeďte poptávku.', 'Nová zakázka', () => openJobForm()));
     if (desktop.matches) {
       // Počítač: nástěnka se sloupcem pro každou fázi; fáze se mění výběrem přímo na kartě.
       return fill(content, h('div', { class: 'board' }, STAGES.map(([key, label]) => {
@@ -1216,9 +1353,10 @@ function screenJob(id) {
       ['Hodnota', money(job.value)],
       ['Termín', job.dueDate && `${formatDay(job.dueDate)}${isOpenJob(job) && job.dueDate < today() ? ' · po termínu' : ''}`],
       ['Řešitel', job.assignee],
-      ['Zařízení', device && [deviceLabel(device), device.location].filter(Boolean).join(' · ')],
+      ['Zařízení', device && deviceLabel(device)],
+      ['Místo', jobPlace(job)],
       ['Poznámka', job.note],
-      ['Poptávka z webu', inquiry && h('a', { href: `#/poptavky/${inquiry.id}`, text: `${inquiry.name || 'Poptávka'} · ${formatDateTime(inquiry.createdAt)}` })]
+      ['Poptávka', inquiry && h('a', { href: `#/poptavky/${inquiry.id}`, text: `${inquirySource(inquiry)} · ${inquiry.name || 'Poptávka'} · ${formatDateTime(inquiry.createdAt)}` })]
     ]);
     const related = state.tasks.filter(task => task.jobId === id).sort((a, b) => Number(!!a.done) - Number(!!b.done) || compareTasks(a, b));
     fill(tasks, related.length ? related.map(task => taskRow(task, { showCustomer: false })) : h('p', { class: 'empty', text: 'K zakázce zatím není žádný úkol.' }));
@@ -1231,7 +1369,7 @@ function screenJob(id) {
 
 // ----- Zákazníci -----
 function screenCustomers() {
-  const search = h('input', { type: 'search', id: 'customer-search', placeholder: 'Jméno, obec, telefon, e-mail…', value: ui.customerSearch });
+  const search = h('input', { type: 'search', id: 'customer-search', placeholder: 'Jméno, obec, PSČ, telefon, e-mail…', value: ui.customerSearch });
   const type = selectOf([['all', 'Všechny typy'], ...CUSTOMER_TYPES], ui.customerType, { id: 'customer-type' });
   const count = h('p', { class: 'list-count' });
   const list = h('div', { class: 'list' });
@@ -1240,30 +1378,46 @@ function screenCustomers() {
       h('div', { class: 'field' }, [h('label', { for: 'customer-search', class: 'visually-hidden', text: 'Hledat zákazníka' }), search]),
       h('div', { class: 'field' }, [h('label', { for: 'customer-type', class: 'visually-hidden', text: 'Typ zákazníka' }), type])
     ]),
-    count, list
+    h('div', { class: 'customer-tools' }, [
+      count,
+      h('button', { type: 'button', class: 'btn btn-small', onclick: importCustomers }, [smallIcon('upload'), 'Import z Excelu']),
+      h('button', { type: 'button', class: 'btn btn-small', onclick: exportCustomers }, [smallIcon('download'), 'Export CSV'])
+    ]), list
   ]);
-  search.addEventListener('input', () => { ui.customerSearch = search.value; update(); });
-  type.addEventListener('change', () => { ui.customerType = type.value; update(); });
+  search.addEventListener('input', () => { ui.customerSearch = search.value; ui.customerLimit = customerPageSize; update(); });
+  type.addEventListener('change', () => { ui.customerType = type.value; ui.customerLimit = customerPageSize; update(); });
   function update() {
-    const needle = normalize(ui.customerSearch.trim());
+    const needle = searchable(ui.customerSearch);
     const digits = ui.customerSearch.replace(/\s/g, '');
     const rows = state.customers.filter(customer => {
       if (ui.customerType !== 'all' && customer.type !== ui.customerType) return false;
-      return !needle || customerHaystack(customer).includes(needle) || (digits.length > 2 && customerHaystack(customer).includes(digits));
+      if (!needle) return true;
+      const text = customerHaystack(customer);
+      return matchesSearch(text, needle) || (digits.length > 2 && text.includes(digits));
     }).sort(byName);
     count.textContent = state.customers.length ? `${rows.length} z ${state.customers.length} ${plural(state.customers.length, 'zákazníka', 'zákazníků', 'zákazníků')}` : '';
-    if (!state.customers.length) return fill(list, emptyState('Zatím tu není žádný zákazník. Přidejte prvního, nebo převeďte poptávku z webu.', 'Nový zákazník', () => openCustomerForm()));
+    if (!state.customers.length) return fill(list, emptyState('Přidejte prvního zákazníka, importujte tabulku z Excelu nebo převeďte poptávku.', 'Nový zákazník', () => openCustomerForm()));
     if (!rows.length) return fill(list, h('p', { class: 'empty', text: 'Tomuto hledání neodpovídá žádný zákazník.' }));
-    fill(list, rows.map(customer => {
-      const devices = state.devices.filter(device => device.customerId === customer.id).length;
+    const deviceCounts = countsByCustomer(state.devices);
+    fill(list, rows.slice(0, ui.customerLimit).map(customer => {
+      const devices = deviceCounts.get(customer.id) || 0;
       return h('a', { class: 'row customer-row', href: `#/zakaznici/${customer.id}` }, [
         h('span', { class: 'avatar', 'aria-hidden': 'true', text: (customer.name || '?').trim().charAt(0).toUpperCase() }),
         h('span', { class: 'row-main' }, [
           h('strong', { text: customer.name || 'Bez názvu' }),
-          h('span', { class: 'row-sub', text: [CUSTOMER_TYPE_LABEL[customer.type], customer.city, customer.phone, devices && `${devices} ${plural(devices, 'zařízení', 'zařízení', 'zařízení')}`].filter(Boolean).join(' · ') })
+          h('span', { class: 'row-sub', text: [CUSTOMER_TYPE_LABEL[customer.type], customerTown(customer), customer.phone, devices && `${devices} ${plural(devices, 'zařízení', 'zařízení', 'zařízení')}`].filter(Boolean).join(' · ') })
         ]),
         smallIcon('chevron')
       ]);
+    }));
+    if (rows.length > ui.customerLimit) list.append(h('button', {
+      type: 'button', class: 'btn', text: `Zobrazit další (${ui.customerLimit} z ${rows.length})`,
+      onclick: () => {
+        const next = ui.customerLimit;
+        ui.customerLimit += customerPageSize;
+        update();
+        list.children[next]?.focus({ preventScroll: true });
+      }
     }));
   }
   return { title: 'Zákazníci', tab: 'zakaznici', action: { label: 'Zákazník', onclick: () => openCustomerForm() }, node, update };
@@ -1295,14 +1449,14 @@ function screenCustomer(id) {
     fill(head, h('h2', { text: customer.name || 'Bez názvu' }), h('p', { class: 'detail-sub' }, [
       h('span', { class: 'pill type-pill', text: CUSTOMER_TYPE_LABEL[customer.type] || 'Jiné' }), customer.contactPerson && h('span', { text: customer.contactPerson })
     ]));
-    const place = [customer.address, customer.city].filter(Boolean).join(' ');
+    const place = [customer.address, customerTown(customer)].filter(Boolean).join(', ');
     fill(actions,
       bigAction('Zavolat', 'phone', customer.phone && telHref(customer.phone)),
       bigAction('E-mail', 'mail', customer.email && mailHref(customer.email)),
       bigAction('Navigovat', 'pin', place && mapHref(place), true));
     detailList(info, [
       ['Kontaktní osoba', customer.contactPerson], ['Telefon', customer.phone], ['E-mail', customer.email],
-      ['Adresa', customer.address], ['Obec', customer.city], ['Poznámka', customer.note]
+      ['Adresa', customer.address], ['Obec', customer.city], ['PSČ', formatPostalCode(customer.postalCode)], ['Poznámka', customer.note]
     ]);
     infoEmpty.hidden = !info.hidden;
 
@@ -1311,7 +1465,7 @@ function screenCustomer(id) {
       type: 'button', class: `row device-row${isDay(device.nextServiceAt) && device.nextServiceAt < today() ? ' is-overdue' : ''}`, onclick: () => openDeviceForm(customer, device)
     }, [
       h('span', { class: 'job-top' }, [h('strong', { text: deviceLabel(device) }), programBadge(device.program)]),
-      h('span', { class: 'row-sub', text: [device.location, device.capacity, formatMonth(device.installedAt) && `instalace ${formatMonth(device.installedAt)}`].filter(Boolean).join(' · ') }),
+      h('span', { class: 'row-sub', text: [servicePlace(device), device.capacity, formatMonth(device.installedAt) && `instalace ${formatMonth(device.installedAt)}`].filter(Boolean).join(' · ') }),
       hasService(device) && h('span', { class: 'service-date' }, [smallIcon('calendar'), serviceDateText(device)])
     ])) : emptyState('Zákazník zatím nemá žádné zařízení. Přidejte čistírnu nebo jinou technologii – pohlídáme její servis.', 'Přidat zařízení', () => openDeviceForm(customer)));
 
@@ -1330,9 +1484,14 @@ function screenCustomer(id) {
 
 // ----- Servis -----
 function screenService() {
+  const search = h('input', { type: 'search', id: 'service-search', placeholder: 'Obec, PSČ, zákazník nebo zařízení…', value: ui.serviceSearch });
   const chips = h('div', { class: 'chips chips-scroll', role: 'group', 'aria-label': 'Servisní program' });
   const list = h('div', { class: 'list' });
-  const node = h('div', { class: 'stack' }, [chips, list]);
+  const node = h('div', { class: 'stack' }, [
+    h('div', { class: 'field search-field' }, [h('label', { for: 'service-search', class: 'visually-hidden', text: 'Hledat servis podle obce, PSČ, zákazníka nebo zařízení' }), search]),
+    chips, list
+  ]);
+  search.addEventListener('input', () => { ui.serviceSearch = search.value; update(); });
   const card = device => {
     const overdue = isDay(device.nextServiceAt) && device.nextServiceAt < today();
     const visit = openVisit(device);
@@ -1341,7 +1500,7 @@ function screenService() {
         device.customerId ? h('a', { class: 'service-customer', href: `#/zakaznici/${device.customerId}`, text: device.customerName || 'Zákazník' }) : h('strong', { text: device.customerName || 'Bez zákazníka' }),
         programBadge(device.program)
       ]),
-      h('p', { class: 'row-sub', text: [deviceLabel(device), device.location].filter(Boolean).join(' · ') }),
+      h('p', { class: 'row-sub', text: deviceDescription(device) }),
       h('p', { class: 'service-date' }, [smallIcon('calendar'), serviceDateText(device)]),
       device.lastServiceAt && h('p', { class: 'row-sub', text: `Poslední servis ${formatDay(device.lastServiceAt)}` }),
       h('div', { class: 'service-actions' }, [
@@ -1353,11 +1512,14 @@ function screenService() {
     ]);
   };
   function update() {
-    const all = serviceDevices();
+    const needle = searchable(ui.serviceSearch);
+    const devices = serviceDevices();
+    const all = devices.filter(device => !needle || matchesSearch(searchable([device.customerName, deviceLabel(device), servicePlace(device)].join(' ')), needle));
     const inProgram = key => all.filter(device => key === 'all' || (device.program || 'none') === key);
     chipRow(chips, [['all', 'Vše', all.length], ['standard', 'STANDARD', inProgram('standard').length], ['premium', 'PREMIUM', inProgram('premium').length], ['none', 'Bez programu', inProgram('none').length]],
       ui.program, key => { ui.program = key; update(); });
-    if (!all.length) return fill(list, emptyState('Zatím žádné zařízení nemá servisní program ani termín servisu. Zařízení přidáte v detailu zákazníka.', 'Přejít na zákazníky', () => go('#/zakaznici')));
+    if (!devices.length) return fill(list, emptyState('Zatím žádné zařízení nemá servisní program ani termín servisu. Zařízení přidáte v detailu zákazníka.', 'Přejít na zákazníky', () => go('#/zakaznici')));
+    if (!all.length) return fill(list, h('p', { class: 'empty', text: 'Tomuto hledání neodpovídá žádné zařízení.' }));
     const rows = inProgram(ui.program);
     fill(list, rows.length ? rows.map(card) : h('p', { class: 'empty', text: 'V tomto programu není žádné zařízení.' }));
   }
@@ -1381,7 +1543,7 @@ function screenTasks() {
   return { title: 'Úkoly', tab: 'prehled', back: '#/prehled', action: { label: 'Úkol', onclick: () => openTaskForm() }, node, update };
 }
 
-// ----- Poptávky z webu -----
+// ----- Poptávky -----
 function screenInquiries() {
   const chips = h('div', { class: 'chips chips-scroll', role: 'group', 'aria-label': 'Stav poptávky' });
   const list = h('div', { class: 'list' });
@@ -1390,12 +1552,12 @@ function screenInquiries() {
     const isOpen = inquiry => ['new', 'in_progress', 'quoted'].includes(inquiry.status);
     const pick = key => state.inquiries.filter(inquiry => key === 'all' || (key === 'open' ? isOpen(inquiry) : inquiry.status === key));
     chipRow(chips, [['open', 'Otevřené', pick('open').length], ['new', 'Nové', pick('new').length], ['all', 'Vše', state.inquiries.length]], ui.inquiryFilter, key => { ui.inquiryFilter = key; update(); });
-    if (!state.inquiries.length) return fill(list, h('p', { class: 'empty', text: 'Zatím nepřišla žádná poptávka. Jakmile ji někdo na webu odešle, objeví se tady.' }));
+    if (!state.inquiries.length) return fill(list, h('p', { class: 'empty', text: 'Zatím nepřišla žádná poptávka.' }));
     // Nové nahoře, ostatní od nejnovější.
     const rows = pick(ui.inquiryFilter).sort((a, b) => Number(b.status === 'new') - Number(a.status === 'new') || millis(b.createdAt) - millis(a.createdAt));
     fill(list, rows.length ? rows.map(inquiryRow) : h('p', { class: 'empty', text: 'Tomuto výběru neodpovídá žádná poptávka.' }));
   }
-  return { title: 'Poptávky z webu', tab: 'prehled', back: '#/prehled', node, update };
+  return { title: 'Poptávky', tab: 'prehled', back: '#/prehled', node, update };
 }
 
 function screenInquiry(id) {
@@ -1427,10 +1589,11 @@ function screenInquiry(id) {
     if (!inquiry) return fill(node, emptyState('Tato poptávka už neexistuje.', 'Zpět na poptávky', () => go('#/poptavky')));
     if (body.parentNode !== node) fill(node, body);
     fill(head, h('h2', { text: inquiry.name || 'Bez jména' }), h('p', { class: 'detail-sub' }, [statusPill(inquiry.status), h('span', { text: `Přijato ${formatDateTime(inquiry.createdAt)}` })]));
+    const place = inquiryPlace(inquiry);
     fill(actions,
       bigAction('Zavolat', 'phone', inquiry.phone && telHref(inquiry.phone)),
       bigAction('E-mail', 'mail', inquiry.email && `${mailHref(inquiry.email)}?subject=${encodeURIComponent(`Re: Poptávka – ${inquiryService(inquiry)}`)}`),
-      bigAction('Navigovat', 'pin', inquiry.location && mapHref(inquiry.location), true));
+      bigAction('Navigovat', 'pin', place && mapHref(place), true));
 
     const job = jobOfInquiry(inquiry);
     const match = !job && matchCustomer(inquiry);
@@ -1443,8 +1606,8 @@ function screenInquiry(id) {
     ]);
 
     detailList(fields, [
-      ['Jazyk webu', inquiryLanguage(inquiry)], ['Služba', inquiryService(inquiry)], ['Druh poptávky', INQUIRY_KIND_LABEL[inquiry.kind]], ['Servisní program', inquiry.program && (PROGRAM_LABEL[inquiry.program] || inquiry.program)],
-      ['Obec', inquiry.location], ['Výrobce', inquiry.manufacturer], ['Typ zařízení', inquiry.deviceType],
+      ['Zdroj', inquirySource(inquiry)], ['Jazyk webu', inquiryLanguage(inquiry)], ['Služba', inquiryService(inquiry)], ['Druh poptávky', INQUIRY_KIND_LABEL[inquiry.kind]], ['Servisní program', inquiry.program && (PROGRAM_LABEL[inquiry.program] || inquiry.program)],
+      ['Obec', inquiry.location], ['PSČ', formatPostalCode(inquiry.postalCode)], ['Výrobce', inquiry.manufacturer], ['Typ zařízení', inquiry.deviceType],
       ['Jméno', inquiry.name], ['E-mail', inquiry.email], ['Telefon', inquiry.phone], ['Zpráva', inquiry.message]
     ]);
     const attachments = Array.isArray(inquiry.attachments) ? inquiry.attachments.filter(file => file && typeof file === 'object') : [];
@@ -1471,10 +1634,11 @@ function screenMore() {
     section('Uživatelé', [users, h('p', { class: 'hint', text: 'Přístup do CRM má každý, kdo je na seznamu správců webu. Přidat nebo odebrat uživatele lze ve Správě webu na kartě „Správci“.' })],
       h('a', { class: 'section-link', href: '../admin/index.html' }, ['Spravovat', smallIcon('chevron')])),
     section('Data', h('div', { class: 'list' }, [
+      h('button', { type: 'button', class: 'row menu-item', onclick: importCustomers }, [icon('upload'), h('span', { class: 'row-main' }, [h('strong', { text: 'Import zákazníků' }), h('span', { class: 'row-sub', text: 'Excel (XLSX), CSV nebo TSV · Kontrola duplicit a doplnění PSČ' })]), smallIcon('chevron')]),
       h('button', { type: 'button', class: 'row menu-item', onclick: exportCustomers }, [icon('download'), h('span', { class: 'row-main' }, [h('strong', { text: 'Export zákazníků (CSV)' }), h('span', { class: 'row-sub', text: 'Tabulka pro Excel – středník, kódování UTF-8' })]), smallIcon('chevron')])
     ])),
     section('Další', h('div', { class: 'list' }, [
-      menuLink('Poptávky z webu', 'inbox', '#/poptavky'),
+      menuLink('Poptávky', 'inbox', '#/poptavky'),
       menuLink('Úkoly', 'tasks', '#/ukoly'),
       menuLink('Správa webu', 'external', '../admin/index.html'),
       menuLink('Nápověda', 'help', '../admin/napoveda.html#crm', true)
@@ -1504,7 +1668,7 @@ const SCREENS = {
   ukoly: () => screenTasks(),
   vice: () => screenMore()
 };
-const TITLES = { prehled: 'Přehled', zakazky: 'Zakázky', zakaznici: 'Zákazníci', servis: 'Servis', poptavky: 'Poptávky z webu', ukoly: 'Úkoly', vice: 'Více' };
+const TITLES = { prehled: 'Přehled', zakazky: 'Zakázky', zakaznici: 'Zákazníci', servis: 'Servis', poptavky: 'Poptávky', ukoly: 'Úkoly', vice: 'Více' };
 const TABS = ['prehled', 'zakazky', 'zakaznici', 'servis', 'vice'];
 let current = null;
 let currentKey = '';
