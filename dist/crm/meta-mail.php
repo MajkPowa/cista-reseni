@@ -5,7 +5,8 @@ header('Content-Type: text/plain; charset=utf-8');
 header('Cache-Control: no-store');
 header('X-Robots-Tag: noindex');
 function stopMail($status, $state) {
-    http_response_code($status);
+    $labels = array(200=>'OK', 400=>'Bad Request', 403=>'Forbidden', 405=>'Method Not Allowed', 503=>'Service Unavailable');
+    header('HTTP/1.1 '.$status.' '.$labels[$status], true, $status);
     exit($state);
 }
 if ($_SERVER['REQUEST_METHOD'] !== 'POST') stopMail(405, 'method');
@@ -24,9 +25,11 @@ twFMQfXta+TJkB6e1MaIGZdafwErcKHWEHuW3uf/VhJjnelHMsb18lI5J4j1uGe4
 STooSKtJ+0uUngjtiueiSUzzKxviw5y7a5lschkjwKxPAgMBAAE=
 -----END PUBLIC KEY-----
 KEY;
-$body = file_get_contents('php://input', false, null, 0, 24577);
+$stream = fopen('php://input', 'rb');
+$body = stream_get_contents($stream, 24577);
+fclose($stream);
 if (!$body || strlen($body) > 24576 || !function_exists('openssl_verify') ||
-    openssl_verify($body, $signature, $key, OPENSSL_ALGO_SHA256) !== 1) stopMail(403, 'denied');
+    openssl_verify($body, $signature, $key, 'sha256') !== 1) stopMail(403, 'denied');
 $data = json_decode($body, true);
 if (!isset($data['purpose'],$data['time'],$data['role']) || $data['purpose'] !== 'cr-meta-mail-v1'
     || !is_int($data['time']) || abs(time()-$data['time']) > 180) stopMail(403, 'expired');
